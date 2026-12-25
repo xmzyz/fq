@@ -17,13 +17,15 @@
 #    sh vless-install.sh --domain v.example.com --uuid xxxxxxxx   # 自定义 UUID
 #    sh vless-install.sh --cert s.crt --key s.key         # 用真证书(CF 可开「完全(严格)」)
 #    sh vless-install.sh --version v26.12.22              # 指定 Xray 版本
+#    sh vless-install.sh --domain v.example.com --no-tls  # 回源不走 TLS: 本机明文 WS(80), CF 模式=灵活(Flexible)
 #    sh vless-install.sh --show                           # 只看当前配置和链接
 #    sh vless-install.sh --uninstall                      # 卸载
 #
 #  装完要做的事(脚本末尾也会打印):
 #    1. 域名 DNS 记录 A -> 服务器公网 IP, 开小黄云(Proxied)
-#    2. Cloudflare SSL/TLS 加密模式 = 完全(Full)   [自签证书用这个]
-#    3. 端口必须是 Cloudflare 支持的 HTTPS 端口: 443/2053/2083/2087/2096/8443
+#    2. Cloudflare SSL/TLS 加密模式: 默认(TLS 回源)= 完全(Full); --no-tls 时 = 灵活(Flexible)
+#    3. 端口必须是 Cloudflare 支持的回源端口:
+#       默认(TLS) 443/2053/2083/2087/2096/8443; --no-tls(明文) 80/8080/8880/2052/2082/2086/2095
 # ==============================================================================
 set -eu
 
@@ -36,6 +38,7 @@ VLESS_VERSION="${VLESS_VERSION:-}"
 VLESS_CERT_SRC="${VLESS_CERT_SRC:-}"
 VLESS_KEY_SRC="${VLESS_KEY_SRC:-}"
 VLESS_CERT_DAYS="${VLESS_CERT_DAYS:-36500}"   # 自签证书有效期(天)
+VLESS_TLS="${VLESS_TLS:-1}"                   # 1=回源 TLS(默认), 0=回源明文(CF 灵活模式)
 
 BIN=/usr/local/bin/xray
 CONF_DIR=/etc/xray
@@ -49,8 +52,9 @@ LOG=/var/log/xray.log
 TMPD=$(mktemp -d)
 trap 'rm -rf "$TMPD"' EXIT
 
-# Cloudflare 回源支持的端口(HTTPS 端口才配合 TLS)
-CF_PORTS="443 2053 2083 2087 2096 8443"
+# Cloudflare 回源支持的端口
+CF_PORTS="443 2053 2083 2087 2096 8443"          # 回源 TLS
+CF_PORTS_PLAIN="80 8080 8880 2052 2082 2086 2095"  # 回源明文
 
 # ------------------------------ 输出工具 ------------------------------
 c_r() { printf '\033[31m%s\033[0m\n' "$*"; }
@@ -100,6 +104,12 @@ ask_all() {
     VLESS_DOMAIN=$(norm_domain "$VLESS_DOMAIN")
     valid_domain "$VLESS_DOMAIN" || die "域名不合法: $VLESS_DOMAIN"
     log "域名: $VLESS_DOMAIN"
+    if [ "$VLESS_TLS" = "0" ]; then
+        [ "$VLESS_PORT_SET" = "1" ] || VLESS_PORT=80
+        log "回源模式: 明文 WS (CF 灵活/Flexible) -> 本机 TCP $VLESS_PORT, 客户端连 CF 的 443"
+    else
+        log "回源模式: TLS (CF 完全/Full) -> 本机 TCP $VLESS_PORT"
+    fi
 
     if [ "$_tty" = "1" ]; then
         if [ "$VLESS_PORT_SET" != "1" ]; then
@@ -114,14 +124,16 @@ ask_all() {
         valid_port "$VLESS_PORT" || die "端口不合法: $VLESS_PORT"
         log "使用端口: TCP $VLESS_PORT"
 
-        printf '\033[36m[?]\033[0m 面板映射的【外部 TCP 端口】(回车=与监听端口相同, 必须能被 CF 回源): '
-        read -r _ep || _ep=""
-        if [ -n "$_ep" ]; then
-            if valid_port "$_ep"; then
-                VLESS_EXT_PORT="$_ep"
-                log "外部端口: TCP $VLESS_EXT_PORT  ->  本机 TCP $VLESS_PORT"
-            else
-                c_r "    端口不合法，已忽略(稍后可手动改链接)"
+        if [ "$VLESS_TLS" != "0" ]; then
+            printf '\033[36m[?]\033[0m 面板映射的【外部 TCP 端口】(回车=与监听端口相同, 必须能被 CF 回源): '
+            read -r _ep || _ep=""
+            if [ -n "$_ep" ]; then
+                if valid_port "$_ep"; then
+                    VLESS_EXT_PORT="$_ep"
+                    log "外部端口: TCP $VLESS_EXT_PORT  ->  本机 TCP $VLESS_PORT"
+                else
+                    c_r "    端口不合法，已忽略(稍后可手动改链接)"
+                fi
             fi
         fi
 
@@ -145,11 +157,19 @@ ask_all() {
     else
         _usep=$VLESS_PORT
     fi
-    case " $CF_PORTS " in
-        *" $_usep "*) ;;
-        *) warn "端口 $_usep 不在 Cloudflare 支持的回源端口里 ($CF_PORTS)"
-           warn "CF 回源只会连 443/2053/2083/2087/2096/8443, 面板映射的外部端口必须是其中之一" ;;
-    esac
+    if [ "$VLESS_TLS" = "0" ]; then
+        # 回源明文: CF 固定回源到本机监听的明文端口, 客户端连的是 CF 的 443
+        case " $CF_PORTS_PLAIN " in
+            *" $_usep "*) ;;
+            *) warn "端口 $_usep 不在 Cloudflare 明文回源端口里 ($CF_PORTS_PLAIN)";;
+        esac
+    else
+        case " $CF_PORTS " in
+            *" $_usep "*) ;;
+            *) warn "端口 $_usep 不在 Cloudflare 支持的回源端口里 ($CF_PORTS)"
+               warn "CF 回源只会连 443/2053/2083/2087/2096/8443, 面板映射的外部端口必须是其中之一" ;;
+        esac
+    fi
 }
 
 # ------------------------------ 参数解析 ------------------------------
@@ -164,6 +184,7 @@ while [ $# -gt 0 ]; do
         --cert)     VLESS_CERT_SRC="${2:?}"; shift 2 ;;
         --key)      VLESS_KEY_SRC="${2:?}"; shift 2 ;;
         --version)  VLESS_VERSION="${2:?}"; shift 2 ;;
+        --no-tls)   VLESS_TLS=0; shift ;;
         --show)     ACTION=show; shift ;;
         --uninstall) ACTION=uninstall; shift ;;
         -h|--help)  usage ;;
@@ -298,15 +319,27 @@ do_show() {
     _port=$(info_get port)
     _ext=$(info_get ext_port)
     _domain=$(info_get domain)
-    [ -n "$VLESS_EXT_PORT" ] && _ext="$VLESS_EXT_PORT"
-    _usep=${_ext:-$_port}
+    _tls=$(info_get tls); [ -n "$_tls" ] || _tls=1
+    [ -n "$VLESS_EXT_PORT" ] && [ "$_tls" != "0" ] && _ext="$VLESS_EXT_PORT"
+    if [ "$_tls" = "0" ]; then
+        _usep=443            # 客户端连 CF 边缘(443), CF 明文回源到本机 _port
+        _ext_show=$_port
+    else
+        _usep=${_ext:-$_port}
+        _ext_show=$_ext
+    fi
     _enc=$(printf '%s' "$_path" | sed 's|/|%2F|g')
     _uri="vless://${_uuid}@${_domain}:${_usep}?encryption=none&security=tls&sni=${_domain}&type=ws&host=${_domain}&path=${_enc}#vless-${_domain}"
 
     echo "==================================================="
     echo " 服务状态 : $(svc_status)"
     echo " 监听端口 : TCP ${_port:-?}"
-    [ -n "${_ext:-}" ] && echo " 外部映射 : TCP ${_ext} -> 本机 TCP ${_port:-?}"
+    if [ "$_tls" = "0" ]; then
+        echo " 回源模式 : 明文 WS (CF 灵活/Flexible), 外部 TCP ${_ext_show} -> 本机 TCP ${_port:-?}"
+    else
+        echo " 回源模式 : TLS (CF 完全/Full)"
+        [ -n "${_ext_show:-}" ] && echo " 外部映射 : TCP ${_ext_show} -> 本机 TCP ${_port:-?}"
+    fi
     echo " 域名/SNI : ${_domain:-?}"
     echo " UUID     : $_uuid"
     echo " WS 路径  : $_path"
@@ -318,19 +351,28 @@ do_show() {
     _ip=$(public_ip)
     c_y "Cloudflare 侧需要满足:"
     c_y "  1) DNS: A 记录 ${_domain} -> ${_ip:-服务器公网IP}, 代理状态=小黄云(Proxied)"
-    c_y "  2) SSL/TLS -> 加密模式 = 完全(Full)  [自签证书用这个; 换真证书才能用 完全(严格)]"
-    c_y "  3) CF 回源端口只能是 443/2053/2083/2087/2096/8443 -> 当前用的: ${_usep}"
+    if [ "$_tls" = "0" ]; then
+        c_y "  2) SSL/TLS -> 加密模式 = 灵活(Flexible)  [CF 回源走明文 HTTP, 客户端连 CF 仍是 CF 证书]"
+        c_y "  3) CF 明文回源端口只能是 80/8080/8880/2052/2082/2086/2095 -> 当前本机: ${_port}"
+    else
+        c_y "  2) SSL/TLS -> 加密模式 = 完全(Full)  [自签证书用这个; 换真证书才能用 完全(严格)]"
+        c_y "  3) CF 回源端口只能是 443/2053/2083/2087/2096/8443 -> 当前用的: ${_usep}"
+    fi
     echo ""
     case " $(local_ips) " in
         *" $_ip "*)
             echo " 本机直接持有公网 IP，无需端口映射。" ;;
         *)
-            if [ -n "${_ext:-}" ]; then
-                c_y " 请确认面板映射: 外部 TCP ${_ext}  ->  本机 TCP ${_port}"
+            if [ -n "${_ext_show:-}" ]; then
+                c_y " 请确认面板映射: 外部 TCP ${_ext_show}  ->  本机 TCP ${_port}"
             else
                 c_y " 检测到 NAT/容器环境 (公网 IP 不在本机网卡上)。"
                 c_y " 请在服务商面板把【外部 TCP 端口】映射到 → 本机 TCP ${_port}"
-                c_y " 映射的外部端口必须是 CF 回源端口 (443/2053/2083/2087/2096/8443)"
+                if [ "$_tls" = "0" ]; then
+                    c_y " 映射的外部端口必须是 CF 明文回源端口 (80/8080/8880/2052/2082/2086/2095)"
+                else
+                    c_y " 映射的外部端口必须是 CF 回源端口 (443/2053/2083/2087/2096/8443)"
+                fi
             fi ;;
     esac
     echo ""
@@ -395,6 +437,7 @@ install_bin() {
 
 install_cert() {
     mkdir -p "$CONF_DIR"
+    [ "$VLESS_TLS" = "0" ] && { log "回源明文模式，不需要证书"; return 0; }
 
     if [ -n "$VLESS_CERT_SRC" ] || [ -n "$VLESS_KEY_SRC" ]; then
         [ -f "$VLESS_CERT_SRC" ] || die "找不到证书文件: $VLESS_CERT_SRC"
@@ -441,6 +484,20 @@ install_config() {
     [ -n "$VLESS_EXT_PORT" ] || VLESS_EXT_PORT="${_old_ext:-}"
 
     log "写入配置 $CONF"
+    if [ "$VLESS_TLS" = "0" ]; then
+        _stream='        "network": "ws",
+        "security": "none",
+        "wsSettings": { "path": "'"$VLESS_PATH"'" }'
+    else
+        _stream='        "network": "ws",
+        "security": "tls",
+        "tlsSettings": {
+          "certificates": [
+            { "certificateFile": "'"$CRT"'", "keyFile": "'"$KEY"'" }
+          ]
+        },
+        "wsSettings": { "path": "'"$VLESS_PATH"'" }'
+    fi
     cat > "$CONF" <<EOF
 {
   "log": { "loglevel": "warning" },
@@ -454,14 +511,7 @@ install_config() {
         "decryption": "none"
       },
       "streamSettings": {
-        "network": "ws",
-        "security": "tls",
-        "tlsSettings": {
-          "certificates": [
-            { "certificateFile": "$CRT", "keyFile": "$KEY" }
-          ]
-        },
-        "wsSettings": { "path": "$VLESS_PATH" }
+$_stream
       },
       "sniffing": { "enabled": true, "destOverride": ["http", "tls", "quic"] }
     }
@@ -478,6 +528,7 @@ EOF
         echo "port=$VLESS_PORT"
         [ -n "$VLESS_EXT_PORT" ] && echo "ext_port=$VLESS_EXT_PORT"
         echo "domain=$VLESS_DOMAIN"
+        echo "tls=$VLESS_TLS"
     } > "$INFO"
     chmod 600 "$INFO"
 }
@@ -580,10 +631,11 @@ verify() {
     else
         warn "未检测到 TCP ${VLESS_PORT} 监听，请看日志: $BIN run -test -c $CONF"
     fi
-    # 本机自测: 打 WS 路径应返回 400/101(说明 TLS+WS 在正常应答), 不是连接失败
-    _code=$(curl -sk --max-time 6 -o /dev/null -w '%{http_code}' \
+    # 本机自测: 打 WS 路径应返回 400/101(说明 WS 在正常应答), 不是连接失败
+    if [ "$VLESS_TLS" = "0" ]; then _scheme=http; _kflag=""; else _scheme=https; _kflag=-k; fi
+    _code=$(curl $_kflag -s --max-time 6 -o /dev/null -w '%{http_code}' \
         -H "Upgrade: websocket" -H "Connection: Upgrade" \
-        "https://127.0.0.1:${VLESS_PORT}${VLESS_PATH}" 2>/dev/null || true)
+        "${_scheme}://127.0.0.1:${VLESS_PORT}${VLESS_PATH}" 2>/dev/null || true)
     case "$_code" in
         101|400|404|403) log "本机 WS 自测通过 (HTTP $_code)" ;;
         *) warn "本机 WS 自测异常 (HTTP ${_code:-无响应})，看日志: tail -20 $LOG" ;;
