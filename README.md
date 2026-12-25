@@ -25,25 +25,6 @@ bash <(curl -fsSL https://raw.githubusercontent.com/xmzyz/fq/main/hy2-install.sh
 bash <(curl -fsSL https://raw.githubusercontent.com/xmzyz/fq/main/reality-oneclick.sh)
 ```
 
-## VLESS + WebSocket + TLS（套 Cloudflare CDN）
-
-```sh
-bash <(curl -fsSL https://raw.githubusercontent.com/xmzyz/fq/main/vless-install.sh)
-```
-
-向导会问域名 / 端口 / 面板映射的外部端口 / WS 路径。装完按提示在 Cloudflare 里：
-DNS 的 A 记录指向服务器 IP 并开小黄云，SSL/TLS 加密模式设为「完全(Full)」；
-回源端口必须是 CF 支持的 443/2053/2083/2087/2096/8443。
-
-```sh
-# 非交互
-bash <(curl -fsSL https://raw.githubusercontent.com/xmzyz/fq/main/vless-install.sh) --domain v.example.com --port 443 --ext-port 443
-# 查看链接
-bash <(curl -fsSL https://raw.githubusercontent.com/xmzyz/fq/main/vless-install.sh) --show
-# 卸载
-bash <(curl -fsSL https://raw.githubusercontent.com/xmzyz/fq/main/vless-install.sh) --uninstall
-```
-
 ## AnyTLS（sing-box 二进制，零包管理依赖）
 
 ```sh
